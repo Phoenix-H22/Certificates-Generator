@@ -6,6 +6,7 @@ use App\Certificates\Rendering\CertificateRenderer;
 use App\Enums\CertificateStatus;
 use App\Jobs\RenderCertificate;
 use App\Models\Certificate;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Storage;
 
 it('stores the PDF on the private disk and marks the certificate rendered', function () {
@@ -52,4 +53,21 @@ it('records the failure when rendering gives up', function () {
     expect($certificate->status)->toBe(CertificateStatus::RenderFailed)
         ->and($certificate->render_error)->toBe('Chromium exploded')
         ->and($certificate->batch->render_failed_count)->toBe(1);
+});
+
+it('keeps the real error of every certificate when the whole queue is failing', function () {
+    config()->set('queue.default', 'database');
+
+    $this->mock(CertificateRenderer::class)
+        ->shouldReceive('pdf')->andThrow(new RenderFailedException('Chromium exploded'));
+
+    $certificates = Certificate::factory()->count(8)->create();
+    $certificates->each(fn (Certificate $c) => RenderCertificate::dispatch($c->id));
+
+    foreach (range(1, 2) as $_) {
+        Artisan::call('queue:work', ['--queue' => 'render', '--stop-when-empty' => true, '--sleep' => 0, '--tries' => 2]);
+        $this->travel(5)->minutes();
+    }
+
+    expect(Certificate::renderFailed()->where('render_error', 'Chromium exploded')->count())->toBe(8);
 });

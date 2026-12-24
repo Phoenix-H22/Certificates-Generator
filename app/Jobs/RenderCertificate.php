@@ -10,7 +10,6 @@ use App\Models\Certificate;
 use Illuminate\Bus\Batchable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
-use Illuminate\Queue\Middleware\ThrottlesExceptions;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Support\Facades\Storage;
 use Throwable;
@@ -35,10 +34,10 @@ class RenderCertificate implements ShouldQueue
     /** @return array<int, object> */
     public function middleware(): array
     {
+        // No ThrottlesExceptions here: it swallows the real error, and every release uses up
+        // one of the tries, so a crash ended as "attempted too many times" for the whole batch.
         return [
             (new WithoutOverlapping('render-certificate-'.$this->certificateId))->releaseAfter(30),
-            // If Chromium keeps crashing, pause this queue for a while instead of burning every job.
-            (new ThrottlesExceptions(5, 2 * 60))->backoff(1),
         ];
     }
 

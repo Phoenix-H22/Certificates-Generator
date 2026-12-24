@@ -10,6 +10,7 @@ use App\Enums\DeliveryStatus;
 use App\Mail\CertificateMail;
 use App\Models\Batch;
 use App\Models\Certificate;
+use DateTimeInterface;
 use Illuminate\Bus\Batchable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -30,6 +31,8 @@ class DeliverCertificate implements ShouldQueue
 
     public int $tries = 3;
 
+    public int $maxExceptions = 3;
+
     /** @var list<int> */
     public array $backoff = [30, 120, 600];
 
@@ -44,7 +47,27 @@ class DeliverCertificate implements ShouldQueue
     /** @return array<int, object> */
     public function middleware(): array
     {
-        return [new RateLimited('whatsapp')];
+        return $this->usesWhatsApp() ? [new RateLimited('whatsapp')] : [];
+    }
+
+    /**
+     * Waiting for the WhatsApp limiter releases the job, and each release counts as an
+     * attempt. A deadline replaces $tries there; real errors still stop at $maxExceptions.
+     */
+    public function retryUntil(): ?DateTimeInterface
+    {
+        return $this->usesWhatsApp() ? now()->addHours(12) : null;
+    }
+
+    private function usesWhatsApp(): bool
+    {
+        return in_array(DeliveryChannel::WhatsApp->value, $this->requestedChannels(Certificate::with('batch')->find($this->certificateId)), true);
+    }
+
+    /** @return list<string> */
+    private function requestedChannels(?Certificate $certificate): array
+    {
+        return $this->channels ?? $certificate?->batch?->deliver_via ?? [];
     }
 
     public function handle(WhatsAppSender $whatsapp): void
@@ -59,7 +82,7 @@ class DeliverCertificate implements ShouldQueue
             return;
         }
 
-        $channels = $this->channels ?? $certificate->batch?->deliver_via ?? [];
+        $channels = $this->requestedChannels($certificate);
         $transient = null;
 
         foreach ($channels as $channelValue) {
@@ -76,15 +99,11 @@ class DeliverCertificate implements ShouldQueue
                 };
             } catch (DeliveryException $e) {
                 $transient = $e;
-
-                if ($this->attempts() >= $this->tries) {
-                    $this->record($certificate, $channel, DeliveryStatus::Failed, $e->getMessage());
-                }
             }
         }
 
-        // Retry the whole job (already-sent channels are skipped above).
-        if ($transient !== null && $this->attempts() < $this->tries) {
+        // Retry the whole job (already-sent channels are skipped above); failed() records the last error.
+        if ($transient !== null) {
             throw $transient;
         }
     }
@@ -154,7 +173,7 @@ class DeliverCertificate implements ShouldQueue
             return;
         }
 
-        foreach ($this->channels ?? $certificate->batch?->deliver_via ?? [] as $channelValue) {
+        foreach ($this->requestedChannels($certificate) as $channelValue) {
             $channel = DeliveryChannel::tryFrom((string) $channelValue);
 
             if ($channel !== null && $certificate->deliveryStatus($channel) === DeliveryStatus::Pending) {

@@ -6,6 +6,7 @@ use App\Jobs\DeliverCertificate;
 use App\Mail\CertificateMail;
 use App\Models\Batch;
 use App\Models\Certificate;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
@@ -139,4 +140,49 @@ it('skips WhatsApp without calling the gateway when the channel is disabled', fu
         ->and($certificate->whatsapp_error)->toContain('WHATSAPP_ENABLED')
         ->and($certificate->batch->whatsapp_failed_count)->toBe(0)
         ->and($certificate->email_status)->toBe(DeliveryStatus::Sent);
+});
+
+it('does not hold e-mails back with the WhatsApp limiter', function () {
+    config()->set('queue.default', 'database');
+    config()->set('certificates.delivery.whatsapp_rate_per_minute', 2);
+
+    $certificates = collect(range(1, 6))->map(fn () => deliverable([], ['deliver_via' => ['email']]));
+    $certificates->each(fn (Certificate $c) => DeliverCertificate::dispatch($c->id));
+
+    Artisan::call('queue:work', ['--queue' => 'deliver', '--stop-when-empty' => true, '--sleep' => 0, '--tries' => 3]);
+
+    Mail::assertSentCount(6);
+});
+
+it('waits for the WhatsApp limiter without running out of tries', function () {
+    Http::fake(['gateway.test/*' => Http::response(['status' => 'success'])]);
+    config()->set('queue.default', 'database');
+    config()->set('certificates.delivery.whatsapp_rate_per_minute', 1);
+
+    $certificates = collect(range(1, 6))->map(fn () => deliverable([], ['deliver_via' => ['whatsapp']]));
+    $certificates->each(fn (Certificate $c) => DeliverCertificate::dispatch($c->id));
+
+    foreach (range(1, 8) as $_) {
+        Artisan::call('queue:work', ['--queue' => 'deliver', '--stop-when-empty' => true, '--sleep' => 0, '--tries' => 3]);
+        $this->travel(65)->seconds();
+    }
+
+    expect(Certificate::where('whatsapp_status', DeliveryStatus::Sent->value)->count())->toBe(6);
+});
+
+it('stops after three real errors and records the last one', function () {
+    Http::fake(['gateway.test/*' => Http::response('down', 503)]);
+    config()->set('queue.default', 'database');
+
+    $certificate = deliverable([], ['deliver_via' => ['whatsapp']]);
+    DeliverCertificate::dispatch($certificate->id);
+
+    foreach (range(1, 5) as $_) {
+        Artisan::call('queue:work', ['--queue' => 'deliver', '--stop-when-empty' => true, '--sleep' => 0, '--tries' => 3]);
+        $this->travel(11)->minutes();
+    }
+
+    expect($certificate->fresh()->whatsapp_status)->toBe(DeliveryStatus::Failed)
+        ->and($certificate->fresh()->whatsapp_error)->toContain('503')
+        ->and($certificate->fresh()->batch->whatsapp_failed_count)->toBe(1);
 });
